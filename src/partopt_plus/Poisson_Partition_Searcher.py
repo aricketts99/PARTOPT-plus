@@ -183,12 +183,21 @@ class Poisson_Partition_Searcher():
 
             self.likelihood_dict[i.pairwise_matrix_assignment_hash] = (i.likelihood,i.calculate_prior())
             
-            for index, particle in enumerate(self.Particle_set):
-                self.Particle_set[index] = Particle(np.array(self.zelous_moves(index,0)),self.Y,self.X,self.Z,self.W,self.C,k_0=self.k_0,alpha=self.alpha,beta=self.beta,rho=self.rho,prior_alpha = self.prior_alpha,prior_theta = self.prior_theta,lambda_=self.lambda_)
-                self.Particle_set[index].point_estimate_theta_and_theta_k(start_1=self.start_1)
-                self.Particle_set[index].calculate_likelihood_given_clustering()
-                self.Particle_set[index].pairwise_assignment()
-                self.likelihood_dict[self.Particle_set[index].pairwise_matrix_assignment_hash] = (self.Particle_set[index].likelihood,self.Particle_set[index].calculate_prior())
+            for index in range(len(self.Particle_set)):
+                print(f'[init] particle {index}: running zealous_moves')
+                tic = time.time()
+                new_assign = self.zealous_moves(index, 0)
+                print(f'[init] particle {index}: took {time.time() - tic:.1f}s')
+                if new_assign is None:
+                    print(f'[init] particle {index}: returned None -> keeping all zeros')
+                    continue
+                print(f'[init] particle {index}: K = {len(np.unique(new_assign))}, '
+                      f'sizes = {np.bincount(new_assign)}')
+                self.Particle_set[index] = self._make_particle(
+                    new_assign, np.arange(self.n), self.W)
+                p = self.Particle_set[index]
+                self.likelihood_dict[p.pairwise_matrix_assignment_hash] = (
+                    p.likelihood, p.calculate_prior())
             self.w = self.update_weights(self.Particle_set)
             
         else:
@@ -322,49 +331,35 @@ class Poisson_Partition_Searcher():
                 
         return
 
-    def update_weights(self,P):
-        M = []
-        uniqiue_M = []
-        indicies = np.triu_indices(P[0].pairwise_matrix_assignment.shape[0])
-        max_post = -1e308
-        for index,particle in enumerate(P):
-            M.append((particle.pairwise_matrix_assignment[indicies]))
-            unique = True
-            for uni_matrix in uniqiue_M:
-                if (uni_matrix==M[index]).all():
-                    unique = False
-                    break
-            if unique == True:
-                uniqiue_M.append(M[index])
-            tmp_log_post = particle.likelihood
-            if tmp_log_post>max_post:
-                max_post = tmp_log_post
-        M = np.array(M)
-        uniqiue_M = np.array(uniqiue_M)
-        particle_unique = []
-        for matrix in M:
-            for index,uniqiue_matrix in enumerate(uniqiue_M):
-                if (matrix == uniqiue_matrix).all():
-                    particle_unique.append(index)
-                    break
+    def update_weights(self, P):
+        """
+        Weights for particle set P. Each unique partition u receives
+        p*_u ∝ exp(loglik_u / mu), split equally among its copies.
+        """
+        iu = np.triu_indices(P[0].pairwise_matrix_assignment.shape[0], k=1)
 
-        particle_counts = Counter(particle_unique)
-        p_star = []
-        tmp_norm = 0
-        for i in range(len(uniqiue_M)):
-            tmp_log_post = P[i].likelihood-max_post
-            tmp_p_star = np.exp(1/self.mu * tmp_log_post)
-            tmp_norm += tmp_p_star
-            p_star.append(tmp_p_star)
-        for index,p in enumerate(p_star):
-            p_star[index] = p/tmp_norm
-        w=[]
-        for index,particle in enumerate(P):
-            weight = p_star[particle_unique[index]]/particle_counts[particle_unique[index]]
-            w.append(weight)
+        group_of = {}   # partition key -> group id
+        rep = []        # group id -> index of one particle holding it
+        groups = []     # particle index -> group id
+        for j, p in enumerate(P):
+            key = np.asarray(p.pairwise_matrix_assignment)[iu].astype(bool).tobytes()
+            if key not in group_of:
+                group_of[key] = len(rep)
+                rep.append(j)
+            groups.append(group_of[key])
 
+        counts = np.bincount(groups)
+        #log_scores = np.array([P[r].likelihood for r in rep], dtype=float)
+        # If weights should use the posterior, use instead:
+        log_scores = np.array([P[r].likelihood + P[r].calculate_prior() for r in rep])
 
-        return w
+        a = log_scores / self.mu
+        a -= a.max()                      # numerical stability
+        p_star = np.exp(a)
+        p_star /= p_star.sum()
+
+        return [p_star[g] / counts[g] for g in groups]
+
     
     def weight_entropy(self,weights):
         '''
@@ -452,8 +447,10 @@ class Poisson_Partition_Searcher():
                     
                     tic = time.time()
                     # #with tqdm_joblib(tqdm(desc="My calculation", total=1000)) as progress_bar:
-                    zeals = Parallel(n_jobs=-1)(delayed(self.zelous_moves)(index, p) for p in cluster_labels)
-                    self.potentials = self.potentials+list(zip(zeals,['z']*len(zeals)))
+                    zeals = Parallel(n_jobs=-1)(
+                        delayed(self.zealous_moves)(index, c) for c in cluster_labels
+                    )
+                    self.potentials += [(z, 'z') for z in zeals if z is not None]
                 self.local_moves(particle)
                 print(len(self.potentials))
                 if global_m == 1:
@@ -698,17 +695,19 @@ class Poisson_Partition_Searcher():
                 k += 1
         return
     
-    def last_zeal(self,objective):
+    def last_zeal(self, objective):
         print('LAST ZEAL')
-        self.potentials = []
         for index, particle in enumerate(self.Particle_set):
+            self.potentials = []
             for c in range(particle.K):
-                self.zelous_moves(particle, c)
-            self.potentials.append((np.array(self.zealous_start(particle)),'zl'))
-            pairwise_assignment_hashes = [tuple(self.pair_wise_ass_2(p[0])) for p in self.potentials]
-            #if n<=450 and len(potentials)<750:
-            objective = self.max_finder(index, particle, pairwise_assignment_hashes, objective)
-        return
+                z = self.zealous_moves(index, c)
+                if z is not None:
+                    self.potentials.append((z, 'z'))
+            self.potentials.append((self.zealous_start(particle), 'zl'))
+            hashes = [tuple(self.pair_wise_ass_2(p[0])) for p in self.potentials]
+            objective = self.max_finder(index, particle, hashes, objective)
+        return objective
+
 
 
     
@@ -744,186 +743,175 @@ class Poisson_Partition_Searcher():
 
 
     
-    def zelous_moves(self,particle,cluster):
-        #print('Cluster: '+str(cluster))
-        options = []
-        #Generate random start
-        not_indicies = [i for i,x in enumerate(self.Particle_set[particle].assignment) if x != cluster]
-        indicies = [i for i,x in enumerate(self.Particle_set[particle].assignment) if x == cluster]
-        #print('Indicies: '+str(indicies))
-        if len(indicies) <= 1:
-            return
-        random_start = np.random.choice(indicies)
-        #print('Start: '+str(random_start))
-        #Initilaise queue with neighbours
-        W_mat = nx.adjacency_matrix(self.W).toarray()
-        Q = np.nonzero(W_mat[:,random_start])[0].tolist()
-        #Visited = queue.copy()
-        V = not_indicies+[random_start]
-        #Assign first element to cluster 0
-        assignment = self.Particle_set[particle].assignment[not_indicies+[random_start]].tolist()
-        order = not_indicies+[random_start]
-        tic = time.time()
-        #while queue is not empty:
-        print(cluster)
-        while len(Q) > 0:
-            index = Q[0]
-            #print('Index: '+str(index))
-            Q = Q[1:]
-            if index in V:
-                continue
-            V.append(index)
-            neighbours = np.nonzero(W_mat[:,index])[0].tolist()
-            #print('Neighbours: '+str(neighbours))
-            #print('Assignment of 0: '+str(assignment[0]))
-            Q = Q+list(set(neighbours)-set(V))
-            #Q = list(set(Q))
-            temp_assignments = []
-            temp_particle_set = []
-            order = order+[index]
-            for count,p in enumerate(self.Particle_set):
-                
-                if count == particle:
-                    continue
-                else:
-                    temp_parts_a = p.assignment[order]
-                    
-                    uniques = np.unique(temp_parts_a).tolist()
-                    keys = dict(zip(uniques, range(len(uniques))))
-                    temp_parts_a = np.array([keys[i] for i in temp_parts_a])
-                    temp_parts = Particle(temp_parts_a,self.Y[order],self.X[order],self.Z[order],self.W.subgraph(order),self.C[order],k_0=self.k_0,alpha=self.alpha,beta=self.beta,rho=self.rho,prior_alpha = self.prior_alpha,prior_theta = self.prior_theta,lambda_=self.lambda_)
-                    temp_parts.point_estimate_theta_and_theta_k(start_1=self.start_1)
-                    temp_parts.calculate_likelihood_given_clustering()
-                    temp_parts.pairwise_assignment()
-                    
-                    temp_particle_set.append(temp_parts)
+    # ------------------------------------------------------------------
+    # Zealous (greedy BFS) moves
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _relabel(labels):
+        """Map arbitrary labels to contiguous 0..K-1 (sorted order)."""
+        return np.unique(labels, return_inverse=True)[1]
 
-            for j in range(0,max(assignment)+2):
-                
-                indicies = [i[1] for i in zip(assignment,order) if i[0]==j]
-                #print('Temp Label: '+str(j))
-                #print('Current indicies of j: '+str(indicies))
-                if sum(W_mat[:,index][indicies]) >= 1 or j == max(assignment)+1:
-
-                    temp_assign = np.array(assignment.copy()+[j])
-                    #print('Tmp Assignment of 0: '+str(temp_assign[0]))
-                    #print('Tmp Assignment of 242: '+str(temp_assign[338]))
-                    temp_particle = Particle(temp_assign,self.Y[order],self.X[order],self.Z[order],self.W.subgraph(order),self.C[order],k_0=self.k_0,alpha=self.alpha,beta=self.beta,rho=self.rho,prior_alpha = self.prior_alpha,prior_theta = self.prior_theta,lambda_=self.lambda_)
-                    temp_particle.point_estimate_theta_and_theta_k(start_1=self.start_1)
-                    temp_particle.calculate_likelihood_given_clustering()
-
-                    temp_particle.pairwise_assignment()
-
-                    temp_weights = self.update_weights(temp_particle_set+[temp_particle])
-                    obj_temp = self.objective(temp_weights, self.weight_entropy(temp_weights),temp_particle_set+[temp_particle],-1)
-
-                    temp_assignments.append((obj_temp,temp_assign,j))
-            
-            options.append(temp_assignments)
-            #print('Assignment: '+str(max(temp_assignments,key=lambda x: x[0])[-1]))
-
-            assignment = list(max(temp_assignments, key=lambda item: item[0])[1])
-            #print('Assignment of 242: '+str(assignment[338]))
-            #input()
-        #for j in 0 to max(assignment)+1
-        #Find indicies of cluster
-        #See if connected
-        #Define particles of potential
-        #Calculate potential
-        #choose best
-        #add neighbours such that not in visited
-        assignment = [i[0] for i in sorted(zip(assignment, order), key=lambda x:x[1])]
-        for cluster in np.unique(assignment):
-            indicies = [i for i,x in enumerate(self.Particle_set[particle].assignment) if x == cluster]
-            subgraph = nx.subgraph(self.W, indicies)
-            if len(indicies)>1:
-                if not nx.is_connected(subgraph):
-                    print('Not Connected')
-                    print(options)
-                    print(len(assignment))
-                    return
-        if len(assignment) != self.n:
-            return
-        #self.potentials.append((np.array(assignment),'z'))
-        return np.array(assignment)#,options,order
+    def _local_subgraph(self, order):
+        """
+        Induced subgraph on the nodes in `order`, relabelled so that node i
+        corresponds to row i of self.Y[order], self.X[order], etc.
+        """
+        pos = {node: i for i, node in enumerate(order)}
+        H = self.W.__class__()
+        H.add_nodes_from(range(len(order)))
+        H.add_edges_from(
+            (pos[u], pos[v], d)
+            for u, v, d in self.W.subgraph(order).edges(data=True)
+        )
+        return H
     
-    def zealous_start(self,particle):
-        options = []
-        #Generate random start
-        random_start = np.random.choice(self.n)
-        #Initilaise queue with neighbours
-        W_mat = nx.adjacency_matrix(self.W).toarray()
-        Q = np.nonzero(W_mat[:,random_start])[0].tolist()
-        #Visited = queue.copy()
-        V = [random_start]
-        #Assign first element to cluster 0
-        assignment = [0]
-        order = [random_start]
-        #while queue is not empty:
-        while len(Q) > 0:
-            index = Q[0]
-            Q = Q[1:]
-            if index in V:
+    def _restricted_start(self, order):
+        """
+        Slice self.start_1 to the nodes in `order`.
+        Layout: [theta (n x d, row-major), shared params...].
+        Non-array values (e.g. True/None) are passed through unchanged.
+        """
+        s = self.start_1
+        if s is None or np.ndim(s) == 0:
+            return s
+        s = np.asarray(s, dtype=float)
+        d = self.X.shape[2]
+        n_theta = self.n * d
+        theta = s[:n_theta].reshape(self.n, d)[np.asarray(order)].ravel()
+        return np.concatenate([theta, s[n_theta:]])
+
+
+    def _make_particle(self, assignment, order, subgraph):
+        """Build and fit a Particle restricted to the nodes in `order`."""
+        p = Particle(
+            np.asarray(assignment),
+            self.Y[order], self.X[order], self.Z[order],
+            subgraph, self.C[order],
+            k_0=self.k_0, alpha=self.alpha, beta=self.beta, rho=self.rho,
+            prior_alpha=self.prior_alpha, prior_theta=self.prior_theta,
+            lambda_=self.lambda_,
+        )
+        p.point_estimate_theta_and_theta_k(start_1=self._restricted_start(order))
+        p.calculate_likelihood_given_clustering()
+        p.pairwise_assignment()
+        return p
+
+    def _greedy_bfs_assign(self, exclude_idx, seed, fixed_nodes=(),
+                           fixed_labels=(), seed_label=0):
+        """
+        Greedy BFS from `seed`. Each newly visited node receives the label
+        (an adjacent cluster, or a new cluster) that maximises the objective.
+        Nodes in `fixed_nodes` keep `fixed_labels` and are not traversed.
+
+        Returns (order, assignment) as aligned lists.
+        """
+        order = list(fixed_nodes) + [seed]
+        assignment = list(fixed_labels) + [seed_label]
+        label_of = dict(zip(order, assignment))
+        visited = set(order)
+        next_label = max(assignment) + 1
+
+        others = [p for i, p in enumerate(self.Particle_set) if i != exclude_idx]
+        queue = deque(nb for nb in self.W.neighbors(seed) if nb not in visited)
+
+        while queue:
+            node = queue.popleft()
+            if node in visited:
                 continue
-            V.append(index)
-            neighbours = np.nonzero(W_mat[:,index])[0].tolist()
-            Q = Q+list(set(neighbours)-set(V))
-            #Q = list(set(Q))
-            temp_assignments = []
-            temp_particle_set = []
-            order = order+[index]
-            for p in self.Particle_set:
-                if p == particle:
-                    continue
-                else:
-                    temp_parts_a = p.assignment[order]
-                    
-                    uniques = np.unique(temp_parts_a).tolist()
-                    keys = dict(zip(uniques, range(len(uniques))))
-                    temp_parts_a = np.array([keys[i] for i in temp_parts_a])
-                    temp_parts = Particle(temp_parts_a,self.Y[order],self.X[order],self.W.subgraph(order),k_0=self.k_0,alpha=self.alpha,beta=self.beta,rho=self.rho,prior_alpha = self.prior_alpha,prior_theta = self.prior_theta,lambda_=self.lambda_)
-                    
-                    temp_parts.point_estimate_theta_and_theta_k(start_1=self.start_1)
-                    temp_parts.calculate_likelihood_given_clustering()
-                    temp_parts.pairwise_assignment()
+            visited.add(node)
+            queue.extend(nb for nb in self.W.neighbors(node) if nb not in visited)
 
-                    temp_particle_set.append(temp_parts)
-            for j in range(0,max(assignment)+2):
-                indicies = [i[1] for i in zip(assignment,order) if i[0]==j]
-                
-                if sum(W_mat[:,index][indicies]) >= 1 or j == max(assignment)+1:
-                    temp_assign = np.array(assignment.copy()+[j])
+            order.append(node)
+            order_arr = np.asarray(order)
+            subgraph = self._local_subgraph(order)      # once per step
 
-                    uniques = np.unique(temp_assign).tolist()
-                    keys = dict(zip(uniques, range(len(uniques))))
-                    temp_assign = np.array([keys[i] for i in temp_assign])
-                    temp_particle = Particle(temp_assign,self.Y[order],self.X[order],self.Z[order],self.W.subgraph(order),self.C[order],k_0=self.k_0,alpha=self.alpha,beta=self.beta,rho=self.rho,prior_alpha = self.prior_alpha,prior_theta = self.prior_theta,lambda_=self.lambda_)
-                    temp_particle.point_estimate_theta_and_theta_k(start_1=self.start_1)
-                    temp_particle.calculate_likelihood_given_clustering()
-                    temp_particle.pairwise_assignment()
+            # Other particles restricted to the current node set (once per step)
+            others_sub = [
+                self._make_particle(
+                    self._relabel(np.asarray(p.assignment)[order_arr]),
+                    order_arr, subgraph)
+                for p in others
+            ]
 
-                    temp_weights = self.update_weights(temp_particle_set+[temp_particle])
-                    obj_temp = self.objective(temp_weights, self.weight_entropy(temp_weights),temp_particle_set+[temp_particle],-1)
-                    temp_assignments.append((obj_temp,temp_assign,j))
-            options.append(temp_assignments)
-            assignment = list(max(temp_assignments, key=lambda item: item[0])[1])
-        #for j in 0 to max(assignment)+1
-        #Find indicies of cluster
-        #See if connected
-        #Define particles of potential
-        #Calculate potential
-        #choose best
-        #add neighbours such that not in visited
-        assignment = [i[0] for i in sorted(zip(assignment, order), key=lambda x:x[1])]
-        for cluster in np.unique(assignment):
-            indicies = [i for i,x in enumerate(particle.assignment) if x == cluster]
-            subgraph = nx.subgraph(self.W, indicies)
-            if len(indicies)>1:
-                if not nx.is_connected(subgraph):
-                    print('Not Connected')
-                    print(options)
-                    print(len(assignment))
-                    return np.zeros(self.n).astype("int")
-        if len(assignment) != self.n:
-            return np.zeros(self.n).astype("int")
-        return assignment
+            # Candidates: clusters adjacent to `node`, plus a new cluster
+            candidates = {label_of[nb] for nb in self.W.neighbors(node)
+                          if nb in label_of}
+            candidates.add(next_label)
+
+            scores = {}
+            for j in sorted(candidates):
+                cand = self._make_particle(assignment + [j], order_arr, subgraph)
+                ps = others_sub + [cand]
+                w = self.update_weights(ps)
+                scores[j] = self.objective(w, self.weight_entropy(w), ps, -1)
+            best_label = max(scores, key=scores.get)
+
+            assignment.append(best_label)
+            label_of[node] = best_label
+            if best_label == next_label:
+                next_label += 1
+
+        return order, assignment
+
+    def _to_full_assignment(self, order, assignment):
+        """Reorder to node-index order; None if not every node was reached."""
+        if len(order) != self.n:
+            return None
+        full = np.empty(self.n, dtype=int)
+        full[np.asarray(order)] = assignment
+        return full
+
+    def _all_clusters_connected(self, assignment):
+        for k in np.unique(assignment):
+            nodes = np.flatnonzero(assignment == k)
+            if len(nodes) > 1 and not nx.is_connected(self.W.subgraph(nodes)):
+                return False
+        return True
+
+    def zealous_moves(self, particle_idx, cluster, rng=None, validate=False):
+        """
+        Re-split `cluster` of particle `particle_idx` via greedy BFS.
+        Returns an int array of length n, or None if the move is not possible.
+        """
+        rng = np.random if rng is None else rng
+        current = np.asarray(self.Particle_set[particle_idx].assignment)
+
+        members = np.flatnonzero(current == cluster)
+        if len(members) <= 1:
+            return None
+        non_members = np.flatnonzero(current != cluster)
+        seed = int(rng.choice(members))
+
+        order, assignment = self._greedy_bfs_assign(
+            exclude_idx=particle_idx,
+            seed=seed,
+            fixed_nodes=non_members.tolist(),
+            fixed_labels=current[non_members].tolist(),
+            seed_label=cluster,
+        )
+        print(f'[zm] cluster {cluster}: reached {len(order)} of {self.n} nodes')
+        full = self._to_full_assignment(order, assignment)
+        if full is None or (validate and not self._all_clusters_connected(full)):
+            return None
+        return full
+
+    zelous_moves = zealous_moves  # backwards-compatible alias
+
+    def zealous_start(self, particle, rng=None, validate=False):
+        """
+        Build a full clustering from scratch via greedy BFS.
+        Returns an int array of length n (all zeros on failure).
+        """
+        rng = np.random if rng is None else rng
+        exclude_idx = next(
+            (i for i, p in enumerate(self.Particle_set) if p is particle), None
+        )
+        seed = int(rng.choice(self.n))
+
+        order, assignment = self._greedy_bfs_assign(exclude_idx=exclude_idx,
+                                                    seed=seed)
+        full = self._to_full_assignment(order, assignment)
+        if full is None or (validate and not self._all_clusters_connected(full)):
+            return np.zeros(self.n, dtype=int)
+        return full
+
